@@ -16,6 +16,9 @@ Hub only, so programs can talk to each other:
 python3 proemion_hub.py
 ```
 
+On Windows, `start_proemion_hub.bat` starts it in its own window and passes
+any options on.
+
 On start, the hub lists the computer name and the IP addresses clients can use
 in `--interface`, such as:
 

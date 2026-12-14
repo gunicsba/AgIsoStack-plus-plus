@@ -117,8 +117,7 @@ cat > "$UNIT" <<EOF
 # Written by canlink_setup.sh
 [Unit]
 Description=Join vcan0 to the Proemion CANlink hub at $HUB
-Wants=network-online.target
-After=network-online.target systemd-networkd.service sys-subsystem-net-devices-vcan0.device
+After=network.target systemd-networkd.service sys-subsystem-net-devices-vcan0.device
 Requires=sys-subsystem-net-devices-vcan0.device
 
 [Service]
