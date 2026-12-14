@@ -274,6 +274,33 @@ class UpstreamNode(Node):
             log.info("%s: ignoring command 0x%02X: %s", self.name, command, pdu.hex(" ").upper())
 
 
+def get_local_addresses():
+    """The IPv4 addresses other computers can reach this one on, the one with the default route first."""
+    addresses = []
+    # Connecting a UDP socket sends nothing, but picks the address of the interface with the default route
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 9))
+        addresses.append(probe.getsockname()[0])
+    except OSError:
+        pass
+    finally:
+        probe.close()
+    # Windows lists every adapter for the host name. Linux often lists only 127.0.1.1, which is filtered out below.
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addresses.append(info[4][0])
+    except OSError:
+        pass
+    result = []
+    for address in addresses:
+        # 169.254.x.x is what an adapter gives itself when it has no network
+        unreachable = address.startswith(("127.", "169.254.")) or address == "0.0.0.0"
+        if not unreachable and address not in result:
+            result.append(address)
+    return result
+
+
 def set_nodelay(writer):
     sock = writer.get_extra_info("socket")
     if sock is not None:
@@ -350,6 +377,10 @@ async def main(arguments):
     server = await asyncio.start_server(hub.handle_client, listen_host, listen_port)
     for sock in server.sockets:
         log.info("Listening on %s:%d at %d kbit/s", *sock.getsockname()[:2], hub.bitrate_kbit)
+    if listen_host in ("0.0.0.0", "::", ""):
+        log.info("Clients can connect to any of:")
+        for address in [socket.gethostname()] + get_local_addresses():
+            log.info("    --interface %s:%d", address, listen_port)
 
     tasks = []
     for upstream in arguments.upstream:

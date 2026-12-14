@@ -14,6 +14,15 @@ Hub only, so programs can talk to each other:
 python3 proemion_hub.py
 ```
 
+On start, the hub lists the computer name and the IP addresses clients can use
+in `--interface`, such as:
+
+```
+INFO Clients can connect to any of:
+INFO     --interface tractor-pc:30000
+INFO     --interface 192.168.1.145:30000
+```
+
 Hub joined to a CANlink device on the implement bus:
 
 ```bash
