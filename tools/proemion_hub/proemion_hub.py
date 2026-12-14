@@ -7,8 +7,10 @@ the others, never back to the node it came from.
 
 To its clients the hub looks like a CANlink device, so any program that has a CANlink
 driver, such as AgIsoStack++ with "--driver proemion --interface <hub>:30000", can join
-the bus without changes. The hub answers the bitrate commands itself and keeps its own
-bitrate; it never passes a client's bitrate change on to a real device.
+the bus without changes. Like a CANlink, which gives each client its own port, the hub
+accepts clients on ports 30000 to 30004 by default, but here they all share one bus and
+any port takes any number of clients. The hub answers the bitrate commands itself and
+keeps its own bitrate; it never passes a client's bitrate change on to a real device.
 
 Only the standard library is used. Python 3.8 or newer.
 
@@ -373,16 +375,30 @@ def parse_address(text, default_host):
 async def main(arguments):
     hub = Hub(arguments.bitrate)
 
-    listen_host, listen_port = parse_address(arguments.listen, "0.0.0.0")
-    server = await asyncio.start_server(hub.handle_client, listen_host, listen_port)
-    for sock in server.sockets:
-        log.info("Listening on %s:%d at %d kbit/s", *sock.getsockname()[:2], hub.bitrate_kbit)
+    listen_host, first_port = parse_address(arguments.listen, "0.0.0.0")
+    ports = range(first_port, first_port + arguments.ports)
+    servers = []
+    for port in ports:
+        try:
+            servers.append(await asyncio.start_server(hub.handle_client, listen_host, port))
+        except OSError as error:
+            log.error("Cannot listen on port %d: %s", port, error)
+    if not servers:
+        return
+    listening = [server.sockets[0].getsockname()[1] for server in servers]
+    port_text = ", ".join(str(port) for port in listening)
+    log.info("Listening on %s port %s at %d kbit/s, all on one bus", listen_host or "0.0.0.0", port_text, hub.bitrate_kbit)
     if listen_host in ("0.0.0.0", "::", ""):
-        log.info("Clients can connect to any of:")
+        log.info("Clients can connect to any of (any of the ports above works):")
         for address in [socket.gethostname()] + get_local_addresses():
-            log.info("    --interface %s:%d", address, listen_port)
+            log.info("    --interface %s:%d", address, listening[0])
 
     tasks = []
+    upstream_hosts = [parse_address(upstream, "")[0] for upstream in arguments.upstream]
+    for host in sorted(set(upstream_hosts)):
+        if upstream_hosts.count(host) > 1:
+            # A CANlink passes the frames from each port to its other ports, so they would come straight back
+            log.warning("%s is upstream on more than one port: frames will go round in a loop", host)
     for upstream in arguments.upstream:
         host, port = parse_address(upstream, "")
         node = UpstreamNode(hub, host, port)
@@ -391,8 +407,7 @@ async def main(arguments):
     if arguments.stats > 0:
         tasks.append(asyncio.ensure_future(hub.report_statistics(arguments.stats)))
 
-    async with server:
-        await server.serve_forever()
+    await asyncio.gather(*(server.serve_forever() for server in servers))
 
 
 def parse_arguments(argv):
@@ -400,7 +415,15 @@ def parse_arguments(argv):
     parser.add_argument(
         "--listen",
         default="0.0.0.0:%d" % DEFAULT_PORT,
-        help="address and port to accept clients on (default: %(default)s)",
+        help="address and first port to accept clients on (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--ports",
+        type=int,
+        default=5,
+        metavar="COUNT",
+        help="how many consecutive ports to accept clients on, like a CANlink that gives each client its own "
+        "port; all of them are the same bus (default: %(default)s)",
     )
     parser.add_argument(
         "--upstream",

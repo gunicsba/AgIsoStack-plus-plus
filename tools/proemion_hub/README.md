@@ -35,7 +35,8 @@ Options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--listen HOST:PORT` | `0.0.0.0:30000` | Where clients connect |
+| `--listen HOST:PORT` | `0.0.0.0:30000` | Where clients connect, and the first port |
+| `--ports COUNT` | `5` | How many consecutive ports to accept clients on, so 30000 to 30004 by default |
 | `--upstream HOST[:PORT]` | none | A CANlink device or another hub to join to the bus. Can be given more than once. Port 30000 if left out. |
 | `--bitrate KBIT` | `250` | Set on upstream devices and reported to clients |
 | `--stats SECONDS` | `30` | How often to log frame counts, `0` for never |
@@ -78,6 +79,9 @@ and then dropped, which is logged.
 
 ## How it behaves
 
+- A CANlink takes one client per port, so several programs use ports 30000,
+  30001 and so on. The hub accepts clients on the same ports, so those settings
+  work unchanged, but every port is the same bus and takes any number of clients.
 - A frame is sent to every other node, never back to the one that sent it.
 - The hub answers the bitrate commands itself. A client asking for another
   bitrate gets the hub's bitrate in the reply, and nothing is passed on to the
@@ -87,5 +91,8 @@ and then dropped, which is logged.
 - A client that cannot keep up, so that more than 256 KiB waits to be sent to
   it, is disconnected instead of slowing down the others.
 
-Do not link the same bus twice, such as two devices on the same wires, or two
-hubs that are each other's upstream. Frames would go round in a loop.
+Do not link the same bus twice, such as two devices on the same wires, two
+hubs that are each other's upstream, or two ports of the same CANlink as
+upstreams. A CANlink passes the frames from each port to its other ports, like
+the hub does, so frames would go round in a loop. The hub warns about the last
+case on start.
