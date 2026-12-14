@@ -77,6 +77,34 @@ sent to the hub, as the CANlink protocol has no way to carry them. When a real
 adapter's transmit queue is full, a frame from the hub is retried for 100 ms
 and then dropped, which is logged.
 
+### Starting it with the computer
+
+`canlink_setup.sh` sets a Linux computer up to join the hub at every start. It
+creates `vcan0`, installs the client and runs it as the `proemion-client`
+systemd service:
+
+```bash
+sudo ./canlink_setup.sh 192.168.56.1          # port 30000
+sudo ./canlink_setup.sh 192.168.56.1:30001
+sudo ./canlink_setup.sh --remove
+```
+
+Run one client per interface. A second client on the same `vcan0` sends every
+frame back to the hub, which makes a loop.
+
+### Linux in a virtual machine
+
+Keep the hub connection off NAT. A NAT adapter can hold small frames back until
+traffic flows the other way, which stalls transfers. Give the machine a
+host-only adapter for the hub, and keep NAT on a second adapter for the
+internet.
+
+ISOBUS transfers abort when a sender is silent for 750 ms. Under VirtualBox on
+a Windows host with Hyper-V on (its log says "fall back to NEM"), the whole
+virtual machine can stall for that long, so object pool uploads fail at random
+points. Turn Hyper-V off on the host, or use a hypervisor that runs the machine
+directly.
+
 ## How it behaves
 
 - A CANlink takes one client per port, so several programs use ports 30000,
