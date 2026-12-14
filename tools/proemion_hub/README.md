@@ -3,8 +3,10 @@
 `proemion_hub.py` is a CAN bus over TCP. Programs connect to it as if it were a
 Proemion CANlink Wifi-CAN device, and the hub can itself connect to real CANlink
 devices. Every frame from one of them goes to all the others, like on a real bus.
+`proemion_client.py` joins a Linux CAN interface, such as `vcan0`, to the hub.
 
-Python 3.8 or newer, standard library only. It runs on Linux and Windows.
+Python 3.8 or newer, standard library only. The hub runs on Linux and Windows,
+the client on Linux.
 
 ## Running it
 
@@ -48,6 +50,31 @@ AgIsoStack++ programs use the Proemion driver with the hub's address:
 ```
 
 Each program, on Windows, Linux or Android, is then one node on the bus.
+
+## Joining a Linux CAN interface
+
+`proemion_client.py` joins a SocketCAN interface to the hub, so every program
+using that interface on a Linux computer is on the hub's bus. The interface can
+be a virtual `vcan` or a real adapter. It runs on Linux only and needs no root;
+only creating a `vcan` interface does.
+
+```bash
+python3 proemion_client.py 192.168.1.10            # joins vcan0
+python3 proemion_client.py 192.168.1.10 --can can0
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `HUB[:PORT]` | | The hub's computer name or IP address, port 30000 if left out |
+| `--can NAME` | `vcan0` | The CAN interface to join |
+| `--stats SECONDS` | `30` | How often to log frame counts, `0` for never |
+| `-v` | off | Log every frame |
+
+The client reconnects by itself when the hub restarts. Frames on the CAN
+interface are dropped while there is no hub. Remote and error frames are not
+sent to the hub, as the CANlink protocol has no way to carry them. When a real
+adapter's transmit queue is full, a frame from the hub is retried for 100 ms
+and then dropped, which is logged.
 
 ## How it behaves
 
