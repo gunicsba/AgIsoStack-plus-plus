@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""A CAN hub that speaks the Proemion CANlink byte protocol over TCP.
+
+Every program that connects to the hub, and every CANlink device the hub connects to
+with --upstream, is a node on one shared CAN bus: a frame from one node is sent to all
+the others, never back to the node it came from.
+
+To its clients the hub looks like a CANlink device, so any program that has a CANlink
+driver, such as AgIsoStack++ with "--driver proemion --interface <hub>:30000", can join
+the bus without changes. The hub answers the bitrate commands itself and keeps its own
+bitrate; it never passes a client's bitrate change on to a real device.
+
+Only the standard library is used. Python 3.8 or newer.
+
+Do not link the same bus twice, for example two devices on the same wires or two hubs
+that are upstream of each other: frames would then go round in a loop.
+"""
+
+import argparse
+import asyncio
+import logging
+import socket
+import sys
+import time
+
+DEFAULT_PORT = 30000
+
+SOF_BYTE = 0x43
+EOF_BYTE = 0x0D
+
+COMMAND_CAN_11_BIT = 0x00
+COMMAND_CAN_11_BIT_TIMESTAMP = 0x01
+COMMAND_CAN_29_BIT = 0x02
+COMMAND_CAN_29_BIT_TIMESTAMP = 0x03
+COMMAND_GET_BITRATE = 0x56
+COMMAND_SET_BITRATE = 0x57
+
+CAN_FRAME_COMMANDS = (
+    COMMAND_CAN_11_BIT,
+    COMMAND_CAN_11_BIT_TIMESTAMP,
+    COMMAND_CAN_29_BIT,
+    COMMAND_CAN_29_BIT_TIMESTAMP,
+)
+
+BITRATE_KEYS = {
+    10: 0x00,
+    20: 0x01,
+    50: 0x02,
+    100: 0xFE,
+    125: 0x03,
+    250: 0x04,
+    500: 0x05,
+    800: 0x06,
+    1000: 0x07,
+}
+
+# A node whose unsent data grows past this is too slow to keep up with the bus
+MAX_WRITE_BUFFER_BYTES = 256 * 1024
+
+BITRATE_REPLY_TIMEOUT_S = 1.5
+FIRST_RECONNECT_DELAY_S = 1.0
+MAX_RECONNECT_DELAY_S = 3.0
+CONNECT_TIMEOUT_S = 3.0
+
+log = logging.getLogger("proemion_hub")
+
+
+def checksum(data):
+    """XOR of all bytes, as the CANlink protocol uses."""
+    result = 0
+    for byte in data:
+        result ^= byte
+    return result
+
+
+def create_pdu(command, data=b""):
+    """Builds a message: SOF, length of command and data, command, data, checksum, EOF."""
+    pdu = bytearray((SOF_BYTE, 1 + len(data), command))
+    pdu += data
+    pdu.append(checksum(pdu))
+    pdu.append(EOF_BYTE)
+    return bytes(pdu)
+
+
+class PduParser:
+    """Splits a TCP byte stream into messages, skipping bytes that do not form a valid one."""
+
+    def __init__(self, name):
+        self.name = name
+        self.buffer = bytearray()
+
+    def feed(self, data):
+        self.buffer += data
+        pdus = []
+        while self.buffer:
+            start = self.buffer.find(SOF_BYTE)
+            if start < 0:
+                self.buffer.clear()
+                break
+            if start > 0:
+                del self.buffer[:start]
+            if len(self.buffer) < 2:
+                break
+            total_length = self.buffer[1] + 4
+            if len(self.buffer) < total_length:
+                break
+            if self.buffer[total_length - 1] != EOF_BYTE:
+                del self.buffer[0]
+                continue
+            if checksum(self.buffer[: total_length - 2]) != self.buffer[total_length - 2]:
+                log.warning("%s: invalid message checksum", self.name)
+                del self.buffer[0]
+                continue
+            pdus.append(bytes(self.buffer[:total_length]))
+            del self.buffer[:total_length]
+        return pdus
+
+
+def describe_frame(pdu):
+    """A candump-like text of a CAN frame message, for verbose logging."""
+    command = pdu[2]
+    id_length = 4 if command in (COMMAND_CAN_29_BIT, COMMAND_CAN_29_BIT_TIMESTAMP) else 2
+    timestamp_length = 4 if command in (COMMAND_CAN_11_BIT_TIMESTAMP, COMMAND_CAN_29_BIT_TIMESTAMP) else 0
+    identifier = int.from_bytes(pdu[3 : 3 + id_length], "big")
+    data_end = 3 + pdu[1] - 1 - timestamp_length
+    data = pdu[3 + id_length : data_end]
+    id_text = "%08X" % (identifier & 0x1FFFFFFF) if id_length == 4 else "%03X" % (identifier & 0x7FF)
+    return "%s [%d] %s" % (id_text, len(data), data.hex(" ").upper())
+
+
+class Node:
+    """One member of the bus: a connected client or an upstream device."""
+
+    def __init__(self, hub, name):
+        self.hub = hub
+        self.name = name
+        self.writer = None
+        self.frames_in = 0
+        self.frames_out = 0
+
+    @property
+    def connected(self):
+        return self.writer is not None and not self.writer.is_closing()
+
+    def send(self, pdu):
+        if not self.connected:
+            return
+        if self.writer.transport.get_write_buffer_size() > MAX_WRITE_BUFFER_BYTES:
+            log.warning("%s: cannot keep up with the bus, disconnecting it", self.name)
+            self.writer.close()
+            return
+        self.writer.write(pdu)
+
+    def send_frame(self, pdu):
+        if self.connected:
+            self.frames_out += 1
+            self.send(pdu)
+
+    def handle_frame(self, pdu):
+        self.frames_in += 1
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("%s -> %s", self.name, describe_frame(pdu))
+        self.hub.publish(pdu, self)
+
+
+class ClientNode(Node):
+    """A program connected to the hub. To it, the hub is a CANlink device."""
+
+    def handle_pdu(self, pdu):
+        command = pdu[2]
+        if command in CAN_FRAME_COMMANDS:
+            self.handle_frame(pdu)
+        elif command == COMMAND_GET_BITRATE:
+            self.send(create_pdu(COMMAND_GET_BITRATE, bytes((self.hub.bitrate_key,))))
+        elif command == COMMAND_SET_BITRATE:
+            requested = pdu[3] if pdu[1] >= 2 else None
+            if requested != self.hub.bitrate_key:
+                log.warning(
+                    "%s: asked for bitrate key %s, but the hub runs at %d kbit/s",
+                    self.name,
+                    "none" if requested is None else "0x%02X" % requested,
+                    self.hub.bitrate_kbit,
+                )
+            # The reply reports the bitrate the bus really has, so a client that wanted another one can tell
+            self.send(create_pdu(COMMAND_SET_BITRATE, bytes((self.hub.bitrate_key,))))
+        else:
+            log.info("%s: ignoring command 0x%02X: %s", self.name, command, pdu.hex(" ").upper())
+
+
+class UpstreamNode(Node):
+    """A CANlink device, or another hub, that the hub connects to and keeps connected."""
+
+    def __init__(self, hub, host, port):
+        super().__init__(hub, "upstream %s:%d" % (host, port))
+        self.host = host
+        self.port = port
+        self.bitrate_confirmed = None
+        self.set_sent = False
+
+    async def run(self):
+        delay = FIRST_RECONNECT_DELAY_S
+        while True:
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(self.host, self.port), CONNECT_TIMEOUT_S
+                )
+            except (OSError, asyncio.TimeoutError) as error:
+                log.warning("%s: cannot connect (%s), retrying in %.0f s", self.name, error or "timed out", delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, MAX_RECONNECT_DELAY_S)
+                continue
+
+            delay = FIRST_RECONNECT_DELAY_S
+            set_nodelay(writer)
+            self.writer = writer
+            log.info("%s: connected", self.name)
+            await self.serve(reader)
+            self.writer = None
+            writer.close()
+            log.warning("%s: connection lost, reconnecting", self.name)
+            await asyncio.sleep(delay)
+
+    async def serve(self, reader):
+        parser = PduParser(self.name)
+        self.bitrate_confirmed = None
+        self.set_sent = False
+        self.send(create_pdu(COMMAND_GET_BITRATE))
+        bitrate_deadline = time.monotonic() + BITRATE_REPLY_TIMEOUT_S
+
+        while self.connected:
+            timeout = None
+            if self.bitrate_confirmed is None:
+                timeout = max(0.0, bitrate_deadline - time.monotonic())
+            try:
+                data = await asyncio.wait_for(reader.read(4096), timeout)
+            except asyncio.TimeoutError:
+                if not self.set_sent:
+                    log.warning("%s: no reply to the bitrate request, setting %d kbit/s", self.name, self.hub.bitrate_kbit)
+                    self.set_bitrate()
+                    bitrate_deadline = time.monotonic() + BITRATE_REPLY_TIMEOUT_S
+                else:
+                    log.warning("%s: did not confirm the bitrate, forwarding its frames anyway", self.name)
+                    self.bitrate_confirmed = False
+                continue
+            except OSError as error:
+                log.warning("%s: %s", self.name, error)
+                return
+            if not data:
+                return
+            for pdu in parser.feed(data):
+                self.handle_pdu(pdu)
+
+    def set_bitrate(self):
+        self.set_sent = True
+        self.send(create_pdu(COMMAND_SET_BITRATE, bytes((self.hub.bitrate_key,))))
+
+    def handle_pdu(self, pdu):
+        command = pdu[2]
+        if command in CAN_FRAME_COMMANDS:
+            self.handle_frame(pdu)
+        elif command in (COMMAND_GET_BITRATE, COMMAND_SET_BITRATE) and pdu[1] >= 2:
+            key = pdu[3]
+            if key == self.hub.bitrate_key:
+                if self.bitrate_confirmed is not True:
+                    log.info("%s: bitrate is %d kbit/s", self.name, self.hub.bitrate_kbit)
+                self.bitrate_confirmed = True
+            elif not self.set_sent:
+                log.info("%s: bitrate key is 0x%02X, changing it to %d kbit/s", self.name, key, self.hub.bitrate_kbit)
+                self.set_bitrate()
+            else:
+                log.error("%s: reports bitrate key 0x%02X after being set to %d kbit/s", self.name, key, self.hub.bitrate_kbit)
+                self.bitrate_confirmed = False
+        else:
+            log.info("%s: ignoring command 0x%02X: %s", self.name, command, pdu.hex(" ").upper())
+
+
+def set_nodelay(writer):
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+
+class Hub:
+    def __init__(self, bitrate_kbit):
+        self.bitrate_kbit = bitrate_kbit
+        self.bitrate_key = BITRATE_KEYS[bitrate_kbit]
+        self.nodes = []
+        self.next_client_number = 1
+
+    def publish(self, pdu, source):
+        for node in self.nodes:
+            if node is not source:
+                node.send_frame(pdu)
+
+    async def handle_client(self, reader, writer):
+        peer = writer.get_extra_info("peername")
+        node = ClientNode(self, "client %d (%s:%d)" % (self.next_client_number, peer[0], peer[1]))
+        self.next_client_number += 1
+        set_nodelay(writer)
+        node.writer = writer
+        self.nodes.append(node)
+        log.info("%s: connected, %d nodes on the bus", node.name, len(self.nodes))
+
+        parser = PduParser(node.name)
+        try:
+            while node.connected:
+                data = await reader.read(4096)
+                if not data:
+                    break
+                for pdu in parser.feed(data):
+                    node.handle_pdu(pdu)
+        except OSError as error:
+            log.info("%s: %s", node.name, error)
+        finally:
+            self.nodes.remove(node)
+            writer.close()
+            log.info(
+                "%s: disconnected after %d frames in and %d out, %d nodes on the bus",
+                node.name,
+                node.frames_in,
+                node.frames_out,
+                len(self.nodes),
+            )
+
+    async def report_statistics(self, interval):
+        last = {}
+        while True:
+            await asyncio.sleep(interval)
+            for node in self.nodes:
+                counts = (node.frames_in, node.frames_out)
+                if last.get(node) != counts:
+                    log.info("%s: %d frames in, %d out", node.name, *counts)
+                    last[node] = counts
+
+
+def parse_address(text, default_host):
+    host, separator, port = text.rpartition(":")
+    if not separator:
+        return text, DEFAULT_PORT
+    return (host or default_host), int(port)
+
+
+async def main(arguments):
+    hub = Hub(arguments.bitrate)
+
+    listen_host, listen_port = parse_address(arguments.listen, "0.0.0.0")
+    server = await asyncio.start_server(hub.handle_client, listen_host, listen_port)
+    for sock in server.sockets:
+        log.info("Listening on %s:%d at %d kbit/s", *sock.getsockname()[:2], hub.bitrate_kbit)
+
+    tasks = []
+    for upstream in arguments.upstream:
+        host, port = parse_address(upstream, "")
+        node = UpstreamNode(hub, host, port)
+        hub.nodes.append(node)
+        tasks.append(asyncio.ensure_future(node.run()))
+    if arguments.stats > 0:
+        tasks.append(asyncio.ensure_future(hub.report_statistics(arguments.stats)))
+
+    async with server:
+        await server.serve_forever()
+
+
+def parse_arguments(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--listen",
+        default="0.0.0.0:%d" % DEFAULT_PORT,
+        help="address and port to accept clients on (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--upstream",
+        action="append",
+        default=[],
+        metavar="HOST[:PORT]",
+        help="a CANlink device or another hub to join to the bus, can be given more than once (default port %d)"
+        % DEFAULT_PORT,
+    )
+    parser.add_argument(
+        "--bitrate",
+        type=int,
+        default=250,
+        choices=sorted(BITRATE_KEYS),
+        help="bitrate in kbit/s, set on upstream devices and reported to clients (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--stats",
+        type=float,
+        default=30,
+        metavar="SECONDS",
+        help="log frame counts this often, 0 to turn off (default: %(default)s)",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="log every frame")
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    args = parse_arguments(sys.argv[1:])
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+    try:
+        asyncio.run(main(args))
+    except KeyboardInterrupt:
+        pass
