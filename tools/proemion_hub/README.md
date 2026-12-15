@@ -43,6 +43,8 @@ Options:
 | `--upstream HOST[:PORT]` | none | A CANlink device or another hub to join to the bus. Can be given more than once. Port 30000 if left out. |
 | `--bitrate KBIT` | `250` | Set on upstream devices and reported to clients |
 | `--stats SECONDS` | `30` | How often to log frame counts, `0` for never |
+| `--no-isoaglib` | off | Do not take the place of ISOAgLib's CAN server, see below |
+| `--isoaglib-bus BUS` | `0` | The bus number ISOAgLib programs use for the hub's bus |
 | `-v` | off | Log every frame |
 
 ## Connecting programs
@@ -54,6 +56,19 @@ AgIsoStack++ programs use the Proemion driver with the hub's address:
 ```
 
 Each program, on Windows, Linux or Android, is then one node on the bus.
+
+### ISOAgLib programs
+
+Programs built with ISOAgLib, such as the ISOtest tools, reach the bus through
+ISOAgLib's CAN server, which they find on 127.0.0.1, ports 36798 and 36799. The
+hub takes the CAN server's place on the computer it runs on, so these programs
+join its bus with no changes: start the hub instead of the CAN server. Several
+of them can run at once, and they hear each other and every other node.
+
+Only the bus number given with `--isoaglib-bus`, 0 by default, is the hub's
+bus. Frames the programs send on other buses are dropped, with a warning. If
+a CAN server already runs, the hub logs that it cannot take its ports and works
+on without it. `--no-isoaglib` leaves the ports to a CAN server.
 
 ## Joining a Linux CAN interface
 

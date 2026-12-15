@@ -12,6 +12,10 @@ accepts clients on ports 30000 to 30004 by default, but here they all share one 
 any port takes any number of clients. The hub answers the bitrate commands itself and
 keeps its own bitrate; it never passes a client's bitrate change on to a real device.
 
+Programs built with ISOAgLib, such as the ISOtest tools, normally reach the bus through ISOAgLib's
+CAN server. The hub also takes their place: such programs on this computer connect to it on
+127.0.0.1, ports 36798 and 36799, as they would to the CAN server, and join the same bus.
+
 Only the standard library is used. Python 3.8 or newer.
 
 Do not link the same bus twice, for example two devices on the same wires or two hubs
@@ -22,6 +26,7 @@ import argparse
 import asyncio
 import logging
 import socket
+import struct
 import sys
 import time
 
@@ -63,6 +68,25 @@ BITRATE_REPLY_TIMEOUT_S = 1.5
 FIRST_RECONNECT_DELAY_S = 1.0
 MAX_RECONNECT_DELAY_S = 3.0
 CONNECT_TIMEOUT_S = 3.0
+
+# ISOAgLib's CAN server protocol, from its can_server_interface.h: a command and a data connection, both
+# carrying 32-byte transferBuf_s structures, little endian
+ISOAGLIB_COMMAND_PORT = 36798
+ISOAGLIB_DATA_PORT = 36799
+ISOAGLIB_TRANSFER_SIZE = 32
+ISOAGLIB_ACKNOWLEDGE = 1
+ISOAGLIB_DEREGISTER = 11
+ISOAGLIB_INIT = 20
+ISOAGLIB_QUERY_LOCK = 42
+ISOAGLIB_SEND_DELAY = 60
+ISOAGLIB_DATA = 70
+# The acknowledge's content: an error value, which is 0 for success, or the reply to the command
+ISOAGLIB_ACKNOWLEDGE_CONTENT = {ISOAGLIB_SEND_DELAY: 2, ISOAGLIB_QUERY_LOCK: 3}
+# Command, then the CAN message (ID, extended or not, length, data), bus, message object and send time
+ISOAGLIB_FRAME = struct.Struct("<H2xIii8sBB2xi")
+# The programs take the earlier of the send time and their own clock as the time of a frame, so this makes them
+# use their own clock, which the hub does not know
+ISOAGLIB_NO_SEND_TIME = 0x7FFFFFFF
 
 log = logging.getLogger("proemion_hub")
 
@@ -118,15 +142,28 @@ class PduParser:
         return pdus
 
 
+def decode_frame(pdu):
+    """Returns the identifier, whether it is extended, and the data of a CAN frame message."""
+    command = pdu[2]
+    extended = command in (COMMAND_CAN_29_BIT, COMMAND_CAN_29_BIT_TIMESTAMP)
+    id_length = 4 if extended else 2
+    timestamp_length = 4 if command in (COMMAND_CAN_11_BIT_TIMESTAMP, COMMAND_CAN_29_BIT_TIMESTAMP) else 0
+    identifier = int.from_bytes(pdu[3 : 3 + id_length], "big") & (0x1FFFFFFF if extended else 0x7FF)
+    data_end = 3 + pdu[1] - 1 - timestamp_length
+    return identifier, extended, pdu[3 + id_length : data_end]
+
+
+def encode_frame(identifier, extended, data):
+    """Builds a CAN frame message."""
+    if extended:
+        return create_pdu(COMMAND_CAN_29_BIT, (identifier & 0x1FFFFFFF).to_bytes(4, "big") + data)
+    return create_pdu(COMMAND_CAN_11_BIT, (identifier & 0x7FF).to_bytes(2, "big") + data)
+
+
 def describe_frame(pdu):
     """A candump-like text of a CAN frame message, for verbose logging."""
-    command = pdu[2]
-    id_length = 4 if command in (COMMAND_CAN_29_BIT, COMMAND_CAN_29_BIT_TIMESTAMP) else 2
-    timestamp_length = 4 if command in (COMMAND_CAN_11_BIT_TIMESTAMP, COMMAND_CAN_29_BIT_TIMESTAMP) else 0
-    identifier = int.from_bytes(pdu[3 : 3 + id_length], "big")
-    data_end = 3 + pdu[1] - 1 - timestamp_length
-    data = pdu[3 + id_length : data_end]
-    id_text = "%08X" % (identifier & 0x1FFFFFFF) if id_length == 4 else "%03X" % (identifier & 0x7FF)
+    identifier, extended, data = decode_frame(pdu)
+    id_text = "%08X" % identifier if extended else "%03X" % identifier
     return "%s [%d] %s" % (id_text, len(data), data.hex(" ").upper())
 
 
@@ -187,6 +224,33 @@ class ClientNode(Node):
             self.send(create_pdu(COMMAND_SET_BITRATE, bytes((self.hub.bitrate_key,))))
         else:
             log.info("%s: ignoring command 0x%02X: %s", self.name, command, pdu.hex(" ").upper())
+
+
+class IsoAgLibNode(Node):
+    """A program built with ISOAgLib, connected to the hub as to ISOAgLib's CAN server."""
+
+    def __init__(self, hub, name, bus):
+        super().__init__(hub, name)
+        self.bus = bus
+        self.other_bus_reported = False
+
+    def send_frame(self, pdu):
+        if self.connected:
+            identifier, extended, data = decode_frame(pdu)
+            self.frames_out += 1
+            message = (identifier, int(extended), len(data), data.ljust(8, b"\0"))
+            self.send(ISOAGLIB_FRAME.pack(ISOAGLIB_DATA, *message, self.bus, 0, ISOAGLIB_NO_SEND_TIME))
+
+    def handle_transfer(self, buffer):
+        command, identifier, extended, length, data, bus, _, _ = ISOAGLIB_FRAME.unpack(buffer)
+        if command != ISOAGLIB_DATA:
+            return
+        if bus != self.bus:
+            if not self.other_bus_reported:
+                log.warning("%s: ignoring its frames on bus %d, only bus %d is the hub", self.name, bus, self.bus)
+                self.other_bus_reported = True
+            return
+        self.handle_frame(encode_frame(identifier, extended != 0, data[: max(0, min(length, 8))]))
 
 
 class UpstreamNode(Node):
@@ -318,6 +382,7 @@ class Hub:
         self.bitrate_key = BITRATE_KEYS[bitrate_kbit]
         self.nodes = []
         self.next_client_number = 1
+        self.isoaglib_bus = 0
 
     def publish(self, pdu, source):
         for node in self.nodes:
@@ -343,6 +408,52 @@ class Hub:
                     node.handle_pdu(pdu)
         except OSError as error:
             log.info("%s: %s", node.name, error)
+        finally:
+            self.nodes.remove(node)
+            writer.close()
+            log.info(
+                "%s: disconnected after %d frames in and %d out, %d nodes on the bus",
+                node.name,
+                node.frames_in,
+                node.frames_out,
+                len(self.nodes),
+            )
+
+    async def handle_isoaglib_command(self, reader, writer):
+        """Acknowledges an ISOAgLib program's commands. The hub has one bus with no filters, so it only logs them."""
+        peer = writer.get_extra_info("peername")
+        try:
+            while True:
+                buffer = await reader.readexactly(ISOAGLIB_TRANSFER_SIZE)
+                command = struct.unpack_from("<H", buffer)[0]
+                if command == ISOAGLIB_DEREGISTER:
+                    # ISOAgLib's CAN server closes the connection instead of acknowledging this
+                    break
+                if command == ISOAGLIB_INIT:
+                    bus, bitrate = struct.unpack_from("<B", buffer, 4)[0], struct.unpack_from("<H", buffer, 16)[0]
+                    log.info("ISOAgLib program (%s:%d): opened bus %d at %d kbit/s", peer[0], peer[1], bus, bitrate)
+                content = ISOAGLIB_ACKNOWLEDGE_CONTENT.get(command, 0)
+                writer.write(struct.pack("<H2xii20x", ISOAGLIB_ACKNOWLEDGE, content, 0))
+                await writer.drain()
+        except (asyncio.IncompleteReadError, OSError):
+            pass
+        finally:
+            writer.close()
+
+    async def handle_isoaglib_data(self, reader, writer):
+        peer = writer.get_extra_info("peername")
+        name = "ISOAgLib client %d (%s:%d)" % (self.next_client_number, peer[0], peer[1])
+        node = IsoAgLibNode(self, name, self.isoaglib_bus)
+        self.next_client_number += 1
+        set_nodelay(writer)
+        node.writer = writer
+        self.nodes.append(node)
+        log.info("%s: connected, %d nodes on the bus", node.name, len(self.nodes))
+        try:
+            while node.connected:
+                node.handle_transfer(await reader.readexactly(ISOAGLIB_TRANSFER_SIZE))
+        except (asyncio.IncompleteReadError, OSError):
+            pass
         finally:
             self.nodes.remove(node)
             writer.close()
@@ -392,6 +503,26 @@ async def main(arguments):
         log.info("Clients can connect to any of (any of the ports above works):")
         for address in [socket.gethostname()] + get_local_addresses():
             log.info("    --interface %s:%d", address, listening[0])
+
+    if not arguments.no_isoaglib:
+        hub.isoaglib_bus = arguments.isoaglib_bus
+        try:
+            # The programs connect to 127.0.0.1 only
+            servers.append(await asyncio.start_server(hub.handle_isoaglib_command, "127.0.0.1", ISOAGLIB_COMMAND_PORT))
+            servers.append(await asyncio.start_server(hub.handle_isoaglib_data, "127.0.0.1", ISOAGLIB_DATA_PORT))
+            log.info(
+                "ISOAgLib programs on this computer join as bus %d, on 127.0.0.1 ports %d and %d",
+                hub.isoaglib_bus,
+                ISOAGLIB_COMMAND_PORT,
+                ISOAGLIB_DATA_PORT,
+            )
+        except OSError as error:
+            log.warning(
+                "Cannot take ISOAgLib's CAN server ports %d and %d (%s), is a CAN server running?",
+                ISOAGLIB_COMMAND_PORT,
+                ISOAGLIB_DATA_PORT,
+                error,
+            )
 
     tasks = []
     upstream_hosts = [parse_address(upstream, "")[0] for upstream in arguments.upstream]
@@ -446,6 +577,18 @@ def parse_arguments(argv):
         default=30,
         metavar="SECONDS",
         help="log frame counts this often, 0 to turn off (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--no-isoaglib",
+        action="store_true",
+        help="do not take the place of ISOAgLib's CAN server for programs on this computer",
+    )
+    parser.add_argument(
+        "--isoaglib-bus",
+        type=int,
+        default=0,
+        metavar="BUS",
+        help="the bus number the ISOAgLib programs use for the hub's bus (default: %(default)s)",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="log every frame")
     return parser.parse_args(argv)
